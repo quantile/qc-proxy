@@ -4,7 +4,7 @@ Only exposes live algorithm trades — nothing else.
 Requires API key authentication.
 """
 
-from fastapi import FastAPI, HTTPException, Depends, Security
+from fastapi import FastAPI, HTTPException, Depends, Security, Request
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel
 import httpx
@@ -46,23 +46,46 @@ def get_qc_auth_headers():
     }
 
 
-async def verify_api_key(api_key: str = Security(api_key_header)):
-    """Verify the API key"""
+async def verify_api_key(request: Request, api_key: str = Security(api_key_header)):
+    """Verify the API key from X-API-Key header or Authorization: Bearer header"""
     if not PROXY_API_KEY:
         raise HTTPException(status_code=500, detail="PROXY_API_KEY not configured")
-    
-    if not api_key:
-        raise HTTPException(status_code=401, detail="Missing API key. Use X-API-Key header.")
-    
-    if not secrets.compare_digest(api_key, PROXY_API_KEY):
+
+    # Try X-API-Key header first, then fall back to Authorization: Bearer
+    key = api_key
+    if not key:
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            key = auth[7:]
+
+    if not key:
+        raise HTTPException(status_code=401, detail="Missing API key. Use X-API-Key or Authorization: Bearer header.")
+
+    if not secrets.compare_digest(key, PROXY_API_KEY):
         raise HTTPException(status_code=403, detail="Invalid API key")
-    
-    return api_key
+
+    return key
 
 
 class LiveAlgorithm(BaseModel):
     projectId: int
     deployId: str
+
+
+@app.get("/")
+async def root():
+    """Root route — lists available endpoints"""
+    return {
+        "service": "qc-readonly-proxy",
+        "version": "1.3.0",
+        "endpoints": [
+            "GET /health",
+            "GET /live/list",
+            "GET /live/read?projectId=&deployId=",
+            "GET /live/trades?projectId=&deployId=",
+        ],
+        "auth": "X-API-Key header or Authorization: Bearer <key>",
+    }
 
 
 @app.get("/health")
