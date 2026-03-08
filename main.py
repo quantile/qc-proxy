@@ -12,6 +12,7 @@ import os
 import secrets
 import hashlib
 import time
+import asyncio
 import base64
 
 app = FastAPI(title="QC Read-Only Proxy", version="1.3.0")
@@ -82,6 +83,7 @@ async def root():
             "GET /health",
             "GET /live/list",
             "GET /live/read?projectId=&deployId=",
+            "GET /live/portfolio?deployId=",
             "GET /live/trades?projectId=&deployId=",
         ],
         "auth": "X-API-Key header or Authorization: Bearer <key>",
@@ -135,17 +137,28 @@ async def read_live_algorithm(
         raise HTTPException(status_code=500, detail="QC credentials not configured")
     
     async with httpx.AsyncClient() as client:
-        response = await client.get(
+        # Fetch algorithm state and portfolio in parallel
+        read_req = client.get(
             f"{QC_BASE_URL}/live/read",
             params={"projectId": projectId, "deployId": deployId},
             headers=get_qc_auth_headers(),
             timeout=30.0
         )
-    
-    data = response.json()
+        portfolio_req = client.get(
+            f"{QC_BASE_URL}/live/portfolio/read",
+            params={"algorithmId": deployId},
+            headers=get_qc_auth_headers(),
+            timeout=30.0
+        )
+        read_response, portfolio_response = await asyncio.gather(read_req, portfolio_req)
+
+    data = read_response.json()
     if not data.get("success"):
         raise HTTPException(status_code=400, detail=f"QC API error: {data.get('errors', [])}")
-    
+
+    portfolio_data = portfolio_response.json()
+    portfolio = portfolio_data.get("portfolio", {})
+
     # Return only safe read-only data
     return {
         "success": data.get("success"),
@@ -154,11 +167,39 @@ async def read_live_algorithm(
         "status": data.get("status"),
         "launched": data.get("launched"),
         "stopped": data.get("stopped"),
-        "holdings": data.get("holdings", []),
+        "holdings": portfolio.get("holdings", {}),
+        "cash": portfolio.get("cash", {}),
         "trades": data.get("orders", []),
         "statistics": data.get("statistics", {}),
         "equity": data.get("equity", []),
-        "cash": data.get("cash", {})
+    }
+
+
+@app.get("/live/portfolio")
+async def get_live_portfolio(
+    deployId: str,
+    api_key: str = Depends(verify_api_key)
+):
+    """Get portfolio (holdings + cash) for a live algorithm"""
+    if not QC_USER_ID or not QC_API_TOKEN:
+        raise HTTPException(status_code=500, detail="QC credentials not configured")
+
+    async with httpx.AsyncClient() as client:
+        response = await client.get(
+            f"{QC_BASE_URL}/live/portfolio/read",
+            params={"algorithmId": deployId},
+            headers=get_qc_auth_headers(),
+            timeout=30.0
+        )
+
+    data = response.json()
+    portfolio = data.get("portfolio", {})
+
+    return {
+        "success": data.get("success", False),
+        "deployId": deployId,
+        "holdings": portfolio.get("holdings", {}),
+        "cash": portfolio.get("cash", {}),
     }
 
 
