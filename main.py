@@ -14,13 +14,20 @@ import hashlib
 import time
 import asyncio
 import base64
+import logging
 
-app = FastAPI(title="QC Read-Only Proxy", version="1.3.0")
+app = FastAPI(title="QC Read-Only Proxy", version="1.4.0")
+logger = logging.getLogger("uvicorn.error")
 
 # Config from environment
 QC_USER_ID = os.getenv("QC_USER_ID", "")
 QC_API_TOKEN = os.getenv("QC_API_TOKEN", "")
 QC_BASE_URL = "https://www.quantconnect.com/api/v2"
+
+# Upstream resilience: the QuantConnect API occasionally drops connections or
+# returns a non-JSON body. Retry transient failures rather than 500-ing.
+QC_MAX_RETRIES = 3
+QC_RETRY_BACKOFF = 0.6  # seconds; exponential per attempt
 
 # Proxy API key (you set this)
 PROXY_API_KEY = os.getenv("PROXY_API_KEY")
@@ -45,6 +52,51 @@ def get_qc_auth_headers():
         "Timestamp": timestamp,
         "Authorization": f"Basic {auth_bytes}"
     }
+
+
+async def qc_get(path: str, params: dict | None = None) -> dict:
+    """GET a QuantConnect API endpoint with retry + graceful error handling.
+
+    Retries transient failures (connect/read errors, upstream 5xx, non-JSON
+    bodies). When every attempt fails, raises HTTPException(502) carrying a
+    descriptive message instead of letting an unhandled exception become a
+    bare 500.
+    """
+    if not QC_USER_ID or not QC_API_TOKEN:
+        raise HTTPException(status_code=500, detail="QC credentials not configured")
+
+    url = f"{QC_BASE_URL}{path}"
+    last_error = "unknown error"
+
+    for attempt in range(1, QC_MAX_RETRIES + 1):
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                response = await client.get(url, params=params, headers=get_qc_auth_headers())
+        except httpx.HTTPError as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            logger.warning("QC %s attempt %d/%d transport error: %s",
+                           path, attempt, QC_MAX_RETRIES, last_error)
+        else:
+            if response.status_code >= 500:
+                last_error = f"upstream HTTP {response.status_code}"
+                logger.warning("QC %s attempt %d/%d upstream %s",
+                               path, attempt, QC_MAX_RETRIES, response.status_code)
+            else:
+                try:
+                    return response.json()
+                except ValueError:
+                    snippet = response.text[:200].replace("\n", " ")
+                    last_error = f"non-JSON response (HTTP {response.status_code}): {snippet!r}"
+                    logger.warning("QC %s attempt %d/%d decode error: %s",
+                                   path, attempt, QC_MAX_RETRIES, last_error)
+
+        if attempt < QC_MAX_RETRIES:
+            await asyncio.sleep(QC_RETRY_BACKOFF * (2 ** (attempt - 1)))
+
+    raise HTTPException(
+        status_code=502,
+        detail=f"QuantConnect upstream unavailable after {QC_MAX_RETRIES} attempts: {last_error}",
+    )
 
 
 async def verify_api_key(request: Request, api_key: str = Security(api_key_header)):
@@ -78,12 +130,12 @@ async def root():
     """Root route — lists available endpoints"""
     return {
         "service": "qc-readonly-proxy",
-        "version": "1.3.0",
+        "version": "1.4.0",
         "endpoints": [
             "GET /health",
             "GET /live/list",
             "GET /live/read?projectId=&deployId=",
-            "GET /live/portfolio?deployId=",
+            "GET /live/portfolio?projectId=",
             "GET /live/trades?projectId=&deployId=",
         ],
         "auth": "X-API-Key header or Authorization: Bearer <key>",
@@ -96,7 +148,7 @@ async def health():
     return {
         "status": "ok", 
         "service": "qc-readonly-proxy", 
-        "version": "1.3.0",
+        "version": "1.4.0",
         "qc_configured": bool(QC_USER_ID and QC_API_TOKEN)
     }
 
@@ -104,20 +156,10 @@ async def health():
 @app.get("/live/list")
 async def list_live_algorithms(api_key: str = Depends(verify_api_key)):
     """List all live algorithms (read-only)"""
-    if not QC_USER_ID or not QC_API_TOKEN:
-        raise HTTPException(status_code=500, detail="QC credentials not configured")
-    
-    async with httpx.AsyncClient() as client:
-        response = await client.get(
-            f"{QC_BASE_URL}/live/list",
-            headers=get_qc_auth_headers(),
-            timeout=30.0
-        )
-    
-    data = response.json()
+    data = await qc_get("/live/list")
     if not data.get("success"):
         raise HTTPException(status_code=400, detail=f"QC API error: {data.get('errors', [])}")
-    
+
     return data
 
 
@@ -133,30 +175,16 @@ async def read_live_algorithm(
     - projectId: The project ID
     - deployId: The deploy ID from /live/list
     """
-    if not QC_USER_ID or not QC_API_TOKEN:
-        raise HTTPException(status_code=500, detail="QC credentials not configured")
-    
-    async with httpx.AsyncClient() as client:
-        # Fetch algorithm state and portfolio in parallel
-        read_req = client.get(
-            f"{QC_BASE_URL}/live/read",
-            params={"projectId": projectId, "deployId": deployId},
-            headers=get_qc_auth_headers(),
-            timeout=30.0
-        )
-        portfolio_req = client.get(
-            f"{QC_BASE_URL}/live/portfolio/read",
-            params={"algorithmId": deployId},
-            headers=get_qc_auth_headers(),
-            timeout=30.0
-        )
-        read_response, portfolio_response = await asyncio.gather(read_req, portfolio_req)
+    # Fetch algorithm state and portfolio in parallel; each call retries
+    # transient upstream failures independently.
+    data, portfolio_data = await asyncio.gather(
+        qc_get("/live/read", params={"projectId": projectId, "deployId": deployId}),
+        qc_get("/live/portfolio/read", params={"projectId": projectId}),
+    )
 
-    data = read_response.json()
     if not data.get("success"):
         raise HTTPException(status_code=400, detail=f"QC API error: {data.get('errors', [])}")
 
-    portfolio_data = portfolio_response.json()
     portfolio = portfolio_data.get("portfolio", {})
 
     # Return only safe read-only data
@@ -177,30 +205,11 @@ async def read_live_algorithm(
 
 @app.get("/live/portfolio")
 async def get_live_portfolio(
-    deployId: str,
+    projectId: int,
     api_key: str = Depends(verify_api_key)
 ):
     """Get portfolio (holdings + cash) for a live algorithm"""
-    if not QC_USER_ID or not QC_API_TOKEN:
-        raise HTTPException(status_code=500, detail="QC credentials not configured")
-
-    async with httpx.AsyncClient() as client:
-        response = await client.get(
-            f"{QC_BASE_URL}/live/portfolio/read",
-            params={"algorithmId": deployId},
-            headers=get_qc_auth_headers(),
-            timeout=30.0
-        )
-
-    data = response.json()
-    portfolio = data.get("portfolio", {})
-
-    return {
-        "success": data.get("success", False),
-        "deployId": deployId,
-        "holdings": portfolio.get("holdings", {}),
-        "cash": portfolio.get("cash", {}),
-    }
+    return await qc_get("/live/portfolio/read", params={"projectId": projectId})
 
 
 @app.get("/live/trades")
